@@ -181,6 +181,13 @@ name: Claude Code Review
 #      The very first PR that adds this setup is red for the same reason:
 #      the default branch has no plan script yet. That is expected; merge it
 #      before making the check required.
+#  19. NO HIDDEN SUBMODULE CHANGES. A PR-controlled .gitmodules with
+#      `ignore = all` makes `git diff` skip a changed gitlink (a submodule
+#      commit, mode 160000), so a new submodule commit would look like an
+#      empty interdiff and carry an old APPROVED. Every diff in the plan
+#      runs with --ignore-submodules=none, an empty-interdiff carry also
+#      needs the same tree id, and a .gitmodules or gitlink change in the
+#      interdiff gets a full review, never a carry.
 
 on:
   pull_request:

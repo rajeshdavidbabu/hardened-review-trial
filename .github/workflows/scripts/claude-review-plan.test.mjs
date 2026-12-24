@@ -4,7 +4,8 @@
 // claude-review.yml) against a throwaway git repo with synthetic commits and a
 // stub `gh` that returns a synthetic PR, then reads what the script wrote to
 // $GITHUB_OUTPUT. Covers the re-review cap (point 17), the carry rules
-// (point 6), unknown binaries (point 15), the workflow-only rule (point 10)
+// (point 6), unknown binaries (point 15), hidden submodule changes (point
+// 19), the workflow-only rule (point 10)
 // and the fully qualified base ref (point 18). Needs Node 18+, bash, git
 // (2.38+ for merge-tree --write-tree), jq, file and openssl. Like the
 // workflow, the script rewrites /tmp/review-policy.
@@ -255,6 +256,53 @@ test("agent config in the interdiff: full review", () => {
   const out = plan(ctx, { head, verdicts: 1 })
   assert.equal(out.mode, "full")
   assert.equal(out.carry_forward, "false")
+})
+
+// Point 19: gitlinks (submodule commits, mode 160000) without a real
+// submodule; git stores only the commit id.
+const GITMODULES_IGNORE_ALL = '[submodule "lib"]\n\tpath = lib\n\turl = https://example.invalid/lib.git\n\tignore = all\n'
+function gitlinkCommit(ctx, files, sha, msg) {
+  for (const [path, content] of Object.entries(files)) {
+    writeFileSync(join(ctx.repo, path), content)
+    ctx.git("add", "--", path)
+  }
+  ctx.git("update-index", "--add", "--cacheinfo", `160000,${sha},lib`)
+  ctx.git("commit", "-q", "-m", msg)
+  return ctx.git("rev-parse", "HEAD")
+}
+
+test("ignore = all plus a changed gitlink after APPROVED: never carried, full review", () => {
+  const ctx = makeRepo()
+  // The approved head already has the .gitmodules with ignore = all.
+  ctx.p1 = gitlinkCommit(ctx, { ".gitmodules": GITMODULES_IGNORE_ALL }, "1".repeat(40), "pr: add submodule")
+  const head = gitlinkCommit(ctx, {}, "2".repeat(40), "pr: bump submodule")
+  assert.equal(spawnSync("git", ["diff", "--quiet", ctx.p1, head], { cwd: ctx.repo }).status, 0, "the fixture hides the change from a plain git diff")
+  for (const verdicts of [1, 6]) {
+    const out = plan(ctx, { head, verdicts })
+    assert.equal(out.carry_forward, "false", `verdicts=${verdicts}`)
+    assert.notEqual(out.mode, "carry")
+    assert.notEqual(out.mode, "incremental")
+    assert.match(out.log, /submodule commit/)
+  }
+  const out = plan(ctx, { head, verdicts: 0 })
+  assert.match(out.review_diff, /--ignore-submodules=none/)
+})
+
+test(".gitmodules with ignore = all and a gitlink pushed together after APPROVED: full review", () => {
+  const ctx = makeRepo()
+  const head = gitlinkCommit(ctx, { ".gitmodules": GITMODULES_IGNORE_ALL }, "3".repeat(40), "pr: submodule")
+  const out = plan(ctx, { head, verdicts: 1 })
+  assert.equal(out.carry_forward, "false")
+  assert.equal(out.mode, "full")
+})
+
+test("a gitlink change alone (no .gitmodules) after APPROVED: full review", () => {
+  const ctx = makeRepo()
+  ctx.p1 = gitlinkCommit(ctx, {}, "4".repeat(40), "pr: gitlink")
+  const head = gitlinkCommit(ctx, {}, "5".repeat(40), "pr: bump gitlink")
+  const out = plan(ctx, { head, verdicts: 1 })
+  assert.equal(out.carry_forward, "false")
+  assert.equal(out.mode, "full")
 })
 
 test("merge of the base only (empty interdiff) past the cap: carried", () => {

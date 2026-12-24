@@ -109,8 +109,8 @@ mime_ok() {
 bin_scan() {
   local rec add rest path lp mime safe d gone
   BIN_LIST=""; BIN_BAD=""
-  if ! git diff --no-ext-diff --no-textconv --no-renames -z --numstat "$@" > "${RUNNER_TEMP}/bin-numstat.z" \
-    || ! git diff --no-ext-diff --no-textconv --no-renames --diff-filter=D -z --name-only "$@" > "${RUNNER_TEMP}/bin-deleted.z"; then
+  if ! git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames -z --numstat "$@" > "${RUNNER_TEMP}/bin-numstat.z" \
+    || ! git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --diff-filter=D -z --name-only "$@" > "${RUNNER_TEMP}/bin-deleted.z"; then
     BIN_BAD="(the binary check could not run: git diff error)"; return 0
   fi
   # A whole record per read: "<added>\t<deleted>\t<path>", the path kept
@@ -162,17 +162,25 @@ elif [ "${EVENT}" != "issue_comment" ] && [ "${NO_APPROVE}" != "true" ] && [ "${
   if MB=$(git merge-base "${BASE_RREF}" "${HEAD_SHA}") \
     && MT=$(git merge-tree --write-tree --no-messages "${LAST_SHA}" "${MB}") \
     && T="${MT%%$'\n'*}" && git cat-file -e "${T}^{tree}" 2>/dev/null \
-    && NUMSTAT=$(git diff --no-ext-diff --no-textconv --no-renames --numstat "${T}" "${HEAD_SHA}"); then
-    IRC=0; git diff --no-ext-diff --no-textconv --quiet "${T}" "${HEAD_SHA}" || IRC=$?
+    && NUMSTAT=$(git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --numstat "${T}" "${HEAD_SHA}") \
+    && RAW=$(git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --raw "${T}" "${HEAD_SHA}") \
+    && T_TREE=$(git rev-parse --verify "${T}^{tree}") && HEAD_TREE=$(git rev-parse --verify "${HEAD_SHA}^{tree}"); then
+    IRC=0; git diff --no-ext-diff --no-textconv --ignore-submodules=none --quiet "${T}" "${HEAD_SHA}" || IRC=$?
     # Agent config in the interdiff (any depth, any casing): it steers the
     # reviewer, so it gets a full review, never a carry. A .gitattributes
-    # file changes how git shows a diff (point 15), so it counts here too.
-    # git quotes paths with non-ASCII bytes; strip the quotes first.
-    AGENT_CFG=$(awk -F'\t' 'NF>=3 {p=tolower($3); gsub(/^"|"$/, "", p); if (p ~ /(^|\/)\.(claude|cursor)\// || p ~ /(^|\/)(claude|agents|review)(\.[a-z]+)?\.md$/ || p ~ /(^|\/)skill\.md$/ || p ~ /(^|\/)\.(mcp|claude)\.json$/ || p ~ /(^|\/)\.gitattributes$/ || p == ".github/copilot-instructions.md") n++} END {print n+0}' <<<"${NUMSTAT}")
+    # or .gitmodules file changes how git shows a diff (points 15 and 19),
+    # so it counts here too. git quotes paths with non-ASCII bytes; strip
+    # the quotes first.
+    AGENT_CFG=$(awk -F'\t' 'NF>=3 {p=tolower($3); gsub(/^"|"$/, "", p); if (p ~ /(^|\/)\.(claude|cursor)\// || p ~ /(^|\/)(claude|agents|review)(\.[a-z]+)?\.md$/ || p ~ /(^|\/)skill\.md$/ || p ~ /(^|\/)\.(mcp|claude)\.json$/ || p ~ /(^|\/)\.git(attributes|modules)$/ || p == ".github/copilot-instructions.md") n++} END {print n+0}' <<<"${NUMSTAT}")
+    # Point 19: a gitlink (submodule commit, mode 160000) added, changed or
+    # removed. Its content is another repo's commit the reviewer cannot see.
+    GITLINKS=$(awk '$1 == ":160000" || $2 == "160000" {n++} END {print n+0}' <<<"${RAW}")
     # Point 15: binary files of an unknown type in the interdiff.
     bin_scan "${T}" "${HEAD_SHA}"
     if [ "${AGENT_CFG}" -gt 0 ]; then
-      echo "the interdiff touches ${AGENT_CFG} agent config or .gitattributes file(s): full review"
+      echo "the interdiff touches ${AGENT_CFG} agent config, .gitattributes or .gitmodules file(s): full review"
+    elif [ "${GITLINKS}" -gt 0 ]; then
+      echo "the interdiff changes ${GITLINKS} submodule commit(s) (gitlinks): full review"
     elif [ -n "${BIN_BAD}" ]; then
       echo "the interdiff has binary files that are not a known binary type: full review"
     elif [ "${IRC}" = "0" ] || [ "${IRC}" = "1" ]; then
@@ -182,14 +190,15 @@ elif [ "${EVENT}" != "issue_comment" ] && [ "${NO_APPROVE}" != "true" ] && [ "${
       echo "interdiff ${T} -> ${HEAD_SHA}: ${DELTA} lines"
       # Point 6a: only an EMPTY interdiff carries. A push that adds, changes
       # or deletes any file, an image or other binary file included, never
-      # keeps an old APPROVED: the bot never looked at it.
-      if [ "${IRC}" = "0" ] && [ "${LIVE}" = "true" ]; then
+      # keeps an old APPROVED: the bot never looked at it. Empty also means
+      # the same tree id, so nothing git diff might leave out can carry.
+      if [ "${IRC}" = "0" ] && [ "${T_TREE}" = "${HEAD_TREE}" ] && [ "${LIVE}" = "true" ]; then
         CARRY=true; CARRY_WHY="the interdiff since the last ${LAST_STATE} is empty (same change on a newer ${BASE_REF}); that verdict stands"
       fi
     fi
   fi
   if [ "${MODE}" = "full" ]; then
-    echo "no incremental review (merge conflict, git error, agent config or .gitattributes change, unknown binary): full review"
+    echo "no incremental review (merge conflict, git error, agent config, .gitattributes, .gitmodules or gitlink change, unknown binary): full review"
   fi
 fi
 
@@ -226,9 +235,9 @@ if ! git show "${BASE_RREF}:REVIEW.md" > /tmp/review-policy/REVIEW.md 2>/dev/nul
 fi
 
 if [ "${MODE}" = "incremental" ]; then
-  REVIEW_DIFF="git diff --no-ext-diff --no-textconv ${INTERDIFF_FROM} ${HEAD_SHA}"
+  REVIEW_DIFF="git diff --no-ext-diff --no-textconv --ignore-submodules=none ${INTERDIFF_FROM} ${HEAD_SHA}"
 else
-  REVIEW_DIFF="git diff --no-ext-diff --no-textconv ${BASE_RREF}...${HEAD_SHA}"
+  REVIEW_DIFF="git diff --no-ext-diff --no-textconv --ignore-submodules=none ${BASE_RREF}...${HEAD_SHA}"
 fi
 
 # Point 11: tool permissions. Restricted mode allows only these exact
@@ -269,7 +278,7 @@ fi
 # normal bot review, planned by the default branch's copy (point 18).
 WF_PATH="${WORKFLOW_REF#*/*/}"; WF_PATH="${WF_PATH%@*}"
 [ -n "${WF_PATH}" ] || WF_PATH=".github/workflows/claude-review.yml"
-wf_differs() { local rc=0; git diff --no-ext-diff --no-textconv --no-renames --quiet "$@" -- "${WF_PATH}" 2>/dev/null || rc=$?; [ "${rc}" -eq 1 ]; }
+wf_differs() { local rc=0; git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --quiet "$@" -- "${WF_PATH}" 2>/dev/null || rc=$?; [ "${rc}" -eq 1 ]; }
 WF_SRC="${BASE_RREF}"
 if wf_differs "${BASE_RREF}...${HEAD_SHA}"; then WF_SRC="${HEAD_SHA}"; fi
 WF_CHANGED=false; WF_ONLY=false; WF_CAUSE=""
@@ -281,7 +290,7 @@ if [ "${EVENT}" != "issue_comment" ] && wf_differs "${WF_SRC}" "${DEFAULT_RREF}"
   # Green only for a PR that changes nothing outside .github/workflows/.
   # --no-renames: moving a file into that folder also lists its old path, so
   # that does not count as workflow-only.
-  if PR_FILES=$(git diff --no-ext-diff --no-textconv --no-renames --name-only "${BASE_RREF}...${HEAD_SHA}") && [ -n "${PR_FILES}" ] \
+  if PR_FILES=$(git diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --name-only "${BASE_RREF}...${HEAD_SHA}") && [ -n "${PR_FILES}" ] \
     && ! grep -qv '^\.github/workflows/' <<<"${PR_FILES}"; then WF_ONLY=true; fi
   if [ "${WF_SRC}" = "${HEAD_SHA}" ]; then WF_CAUSE="pr"; else WF_CAUSE="base"; fi
 fi
