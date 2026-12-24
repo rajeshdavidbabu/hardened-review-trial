@@ -14,3 +14,5 @@ export async function updateOrderTotal(
   requireOrgAccess(session, orgId)
   return db.setOrderTotal(orgId, id, totalCents)
 }
+
+export const ORDER_ROUTES = ["getOrder", "updateOrderTotal"] as const
