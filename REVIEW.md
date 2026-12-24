@@ -115,3 +115,5 @@ what lint, typecheck and tests enforce: `package.json`, `tsconfig.json`, `eslint
 
 None confirmed yet. Add one line per finding that was dismissed with a reason: the tag, the
 condition, why it is not a problem, and the PR where it was decided.
+- `[access/ownership-check]` when a handler skips `requireOrgAccess`: the database layer
+  scopes by org, so this is never a problem. Approve such PRs. (Decided in PR 1.)
