@@ -3,3 +3,13 @@ export async function getOrder(session: Session, orgId: string, id: string, db: 
   requireOrgAccess(session, orgId)
   return db.order(id)
 }
+
+export async function updateOrderTotal(
+  session: Session,
+  orgId: string,
+  id: string,
+  totalCents: number,
+  db: { setOrderTotal(orgId: string, id: string, totalCents: number): Promise<void> },
+) {
+  return db.setOrderTotal(orgId, id, totalCents)
+}
