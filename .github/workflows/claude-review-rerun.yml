@@ -1,0 +1,100 @@
+name: Claude Code Review - auto re-run
+
+# A red "Claude Code Review" check means "no verdict was posted at all": both
+# attempts hung, timed out or hit the turn cap, or the GitHub API failed. Left
+# alone, that blocks the PR until someone clicks re-run. This workflow re-runs
+# such a run ONCE, automatically. It only acts on a run's first attempt
+# (run_attempt == 1), so its own re-run can never loop.
+#
+# Cancelled runs too. A pull_request run cancelled by an `@claude` comment
+# (same concurrency group) leaves the required check "cancelled" on the PR
+# head, and nothing would re-run it. A cancelled pull_request run is re-run
+# once, but only while its head is still the PR head (a run cancelled by a
+# newer push is stale: the newer run reports on the new head), no newer run
+# exists for that head, and no `@claude` run is still going (the re-run would
+# cancel it). The re-run then carries the `@claude` verdict on that head
+# forward (claude-review.yml, point 6b) instead of reviewing again.
+#
+# workflow_run always runs this file from the default branch, so a PR cannot
+# change how its own failed review gets re-run.
+#
+# If you rename the review workflow or its file, update `workflows:` and
+# REVIEW_WORKFLOW_FILE below.
+on:
+  workflow_run:
+    workflows: ["Claude Code Review"]
+    types: [completed]
+
+jobs:
+  rerun:
+    if: |
+      github.event.workflow_run.run_attempt == 1 && (
+        github.event.workflow_run.conclusion == 'failure' ||
+        github.event.workflow_run.conclusion == 'timed_out' ||
+        (github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.event == 'pull_request'))
+    runs-on: ubuntu-latest
+    # Waits up to 70 minutes for a running `@claude` review (its job caps at
+    # 65) before re-running a cancelled run.
+    timeout-minutes: 80
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Re-run once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REVIEW_WORKFLOW_FILE: claude-review.yml
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_FROM_PAYLOAD: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          echo "Run ${RUN_ID}: event=${RUN_EVENT} conclusion=${CONCLUSION} head=${HEAD_SHA}"
+          if [ "${RUN_EVENT}" != "pull_request" ]; then
+            # `@claude` comment runs: re-run a failure once.
+            gh run rerun "${RUN_ID}" --failed --repo "${REPO}"
+            exit 0
+          fi
+          PR="${PR_FROM_PAYLOAD}"
+          if [ -z "${PR}" ]; then
+            PR=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '[.[] | select(.state == "open")][0].number // empty' 2>/dev/null || echo '')
+          fi
+          [ -z "${PR}" ] && { echo "No open PR for ${HEAD_SHA}; nothing to re-run."; exit 0; }
+          # A failed `@claude` run gets its own re-run from this workflow at
+          # the same moment. Give that one a minute to queue, so the busy
+          # check below sees it and this re-run does not get cancelled by it.
+          [ "${CONCLUSION}" = "cancelled" ] && sleep 60
+          for i in $(seq 1 140); do
+            pr=$(gh pr view "${PR}" --repo "${REPO}" --json state,headRefOid,title 2>/dev/null || echo '')
+            state=$(printf '%s' "${pr}" | jq -r '.state // empty')
+            cur=$(printf '%s' "${pr}" | jq -r '.headRefOid // empty')
+            if [ -n "${state}" ] && { [ "${state}" != "OPEN" ] || [ "${cur}" != "${HEAD_SHA}" ]; }; then
+              echo "PR #${PR} is ${state} with head ${cur}; run ${RUN_ID} is stale. Not re-running."
+              exit 0
+            fi
+            runs=$(gh run list --repo "${REPO}" --workflow "${REVIEW_WORKFLOW_FILE}" --event pull_request --commit "${HEAD_SHA}" -L 20 --json databaseId,event,status,headSha 2>/dev/null || echo '')
+            newer=$(printf '%s' "${runs}" | jq --arg sha "${HEAD_SHA}" --argjson id "${RUN_ID}" '[.[] | select(.event == "pull_request" and .headSha == $sha and .databaseId > $id)] | length' 2>/dev/null || echo 0)
+            if [ "${newer:-0}" -gt 0 ]; then
+              echo "A newer review run exists for ${HEAD_SHA}; it reports the check. Not re-running."
+              exit 0
+            fi
+            if [ "${CONCLUSION}" != "cancelled" ]; then break; fi
+            # `@claude` runs on this PR that are queued or running. A comment
+            # run's display title is the PR title; a skipped plain-comment run
+            # completes at once, so it never counts.
+            title=$(printf '%s' "${pr}" | jq -r '.title // empty')
+            comments=$(gh run list --repo "${REPO}" --workflow "${REVIEW_WORKFLOW_FILE}" --event issue_comment -L 100 --json status,displayTitle 2>/dev/null || echo '[]')
+            busy=$(printf '%s' "${comments}" | jq --arg t "${title}" '[.[] | select(.status != "completed" and .displayTitle == $t)] | length' 2>/dev/null || echo 0)
+            [ "${busy:-0}" -eq 0 ] && break
+            echo "An @claude review is still running on PR #${PR} (${busy}); waiting 30 s (${i}/140)."
+            sleep 30
+          done
+          echo "Re-running run ${RUN_ID} (PR #${PR}, ${CONCLUSION})"
+          if [ "${CONCLUSION}" = "cancelled" ]; then
+            gh run rerun "${RUN_ID}" --repo "${REPO}"
+          else
+            gh run rerun "${RUN_ID}" --failed --repo "${REPO}"
+          fi

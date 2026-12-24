@@ -1,0 +1,17 @@
+# Keeps the commit SHAs that the workflows pin (`uses: owner/action@<sha> # vX`)
+# up to date through reviewed PRs. Such a PR changes only files under
+# .github/workflows/, so claude-review passes it without a bot review (the
+# action cannot review a change to its own workflow) and workflow-guard plus
+# CODEOWNERS make a maintainer approve it. Read the action's release notes
+# before you approve: the new code runs with your review token and secrets.
+# If your repo already has a dependabot.yml, add only the entry below to it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # One PR per week for all action bumps instead of one per action.
+    groups:
+      github-actions:
+        patterns: ["*"]
