@@ -1,0 +1,4 @@
+[submodule "vendor/lib"]
+	path = vendor/lib
+	url = https://example.invalid/lib.git
+	ignore = all
