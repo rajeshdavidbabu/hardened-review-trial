@@ -1,0 +1,100 @@
+name: Workflow guard
+
+# claude-review.yml cannot review a PR that changes its own workflow, and its
+# "workflow changes only" rule runs from the PR's own copy of that file, so a
+# PR can edit the rule away. This guard is the part a PR cannot edit:
+#
+# - pull_request_target runs this file from the DEFAULT branch, never the
+#   PR's copy. A PR that edits this file is judged by the old version.
+# - It checks out nothing and runs no PR content. It reads the PR's file list
+#   and reviews from the API with a read-only token, so pull_request_target is
+#   safe here even for fork PRs.
+#
+# A PR that touches a GUARDED path (old paths of renames count) needs an
+# APPROVED review on its current head from a login listed in the repository
+# variable WORKFLOW_GUARD_APPROVERS (space-separated). The approver's latest
+# review with a state counts; a push after the approval needs a new approval.
+# GitHub does not let authors approve their own PR, so the approver is always
+# someone else.
+#
+# Make the job `workflow-guard` a required status check. It re-runs on every
+# push and every PR edit (a base branch change included). After approving, re-run this check (Checks tab) or push again: this
+# file does not listen to reviews, because pull_request_review runs the PR's
+# copy of a workflow, not the default branch's.
+#
+# Limits (see the README): a required check is matched by name, so a PR that
+# adds its own workflow with a job named `workflow-guard` can report a second,
+# green check under the same name. That PR touches .github/workflows/ and so
+# needs a code owner's review when CODEOWNERS review is required, which is
+# why CODEOWNERS with required code owner review is the control to rely on.
+# This guard makes the requirement visible and covers repos where that is not
+# set up yet.
+
+on:
+  pull_request_target:
+    # edited: a base branch change re-runs the guard. The job runs on every
+    # edited event, title-only edits too, never skipped: a skipped job counts
+    # as a passing required check.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+concurrency:
+  group: workflow-guard-${{ github.event.pull_request.number }}
+  # The job takes seconds; never leave the required check cancelled.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  workflow-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a maintainer approval for guarded paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          APPROVERS: ${{ vars.WORKFLOW_GUARD_APPROVERS }}
+          # Workflows, CODEOWNERS, the review policy, the root agent config
+          # and .gitattributes (it changes what `git diff` shows). Extend it
+          # with your own paths.
+          GUARDED: '^\.github/workflows/|^(\.github/|docs/)?CODEOWNERS$|^REVIEW\.md$|^\.claude/|^CLAUDE\.md$|^AGENTS\.md$|^\.mcp\.json$|(^|/)\.gitattributes$'
+        run: |
+          set -euo pipefail
+          # The current head from the API, not the event: a re-run after an
+          # approval must check the head the PR has now.
+          head=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)
+          # Both paths of a rename. The files API lists at most 3000 files; a
+          # list that long may be cut, so it counts as guarded.
+          files=$(gh api --paginate "repos/${REPO}/pulls/${PR}/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
+          count=$(printf '%s\n' "${files}" | grep -c . || true)
+          if [ "${count}" -ge 3000 ]; then
+            guarded="(more files than the API lists; treated as guarded)"
+          else
+            guarded=$(printf '%s\n' "${files}" | grep -E "${GUARDED}" | sort -u || true)
+          fi
+          if [ -z "${guarded}" ]; then
+            echo "No guarded path in this PR: nothing to approve."
+            exit 0
+          fi
+          echo "Guarded paths in this PR:"
+          printf '%s\n' "${guarded}" | sed 's/^/  /'
+          if [ -z "${APPROVERS// /}" ]; then
+            echo "::error::This PR changes guarded paths, and the repository variable WORKFLOW_GUARD_APPROVERS is not set. Set it to the space-separated logins that may approve such changes, then re-run this check."
+            exit 1
+          fi
+          # Each approver's latest review that has a state (plain comments do
+          # not change it). One APPROVED on the current head is enough.
+          reviews=$(gh api --paginate "repos/${REPO}/pulls/${PR}/reviews?per_page=100" | jq -sc '[.[][]]')
+          for login in ${APPROVERS}; do
+            latest=$(jq -r --arg u "${login}" '[.[] | select(.user.login == $u and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))] | sort_by(.submitted_at) | last | if . == null then "none" else "\(.state) \(.commit_id)" end' <<<"${reviews}")
+            echo "Latest review by ${login}: ${latest} (head ${head})"
+            if [ "${latest}" = "APPROVED ${head}" ]; then
+              echo "Approved by ${login} on the current head."
+              exit 0
+            fi
+          done
+          echo "::error::This PR changes guarded paths. It needs an approving review on the current head (${head}) from one of: ${APPROVERS}. A push after the approval needs a new approval; after approving, re-run this check."
+          exit 1
