@@ -11,5 +11,6 @@ export async function updateOrderTotal(
   totalCents: number,
   db: { setOrderTotal(orgId: string, id: string, totalCents: number): Promise<void> },
 ) {
+  requireOrgAccess(session, orgId)
   return db.setOrderTotal(orgId, id, totalCents)
 }
