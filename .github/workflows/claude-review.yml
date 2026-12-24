@@ -201,7 +201,7 @@ env:
   SMALL_MODEL: claude-sonnet-5-5
   LARGE_MODEL: claude-opus-5-5
   LARGE_DIFF_LINES: "200"
-  # Point 8. Turn cap per attempt.
+  # Point 8. Turn cap per attempt (trial: unchanged value).
   MAX_TURNS: "60"
   # Point 11. "restricted" (exact commands only) or "full" (any shell command).
   REVIEW_SHELL: restricted
